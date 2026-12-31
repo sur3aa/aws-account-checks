@@ -1,6 +1,6 @@
 # AWS account checks
 
-![Example findings: open SSH, a public bucket policy, missing MFA and an old access key](assets/preview.png)
+![A scan passes four example findings: open SSH, a public bucket policy, a user without MFA and an old access key](assets/hero.svg)
 
 [![tests](https://github.com/sur3aa/aws-account-checks/actions/workflows/tests.yml/badge.svg)](https://github.com/sur3aa/aws-account-checks/actions/workflows/tests.yml)
 
