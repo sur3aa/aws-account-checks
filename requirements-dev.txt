@@ -1,0 +1,3 @@
+-r requirements.txt
+pytest>=8
+moto[ec2,iam,s3,s3control,sts]>=5
