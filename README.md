@@ -1,5 +1,7 @@
 # AWS account checks
 
+![Example findings: open SSH, a public bucket policy, missing MFA and an old access key](assets/preview.png)
+
 [![tests](https://github.com/sur3aa/aws-account-checks/actions/workflows/tests.yml/badge.svg)](https://github.com/sur3aa/aws-account-checks/actions/workflows/tests.yml)
 
 A small Python tool that looks for four common security gaps in an AWS account. It only reads settings and never changes anything.
