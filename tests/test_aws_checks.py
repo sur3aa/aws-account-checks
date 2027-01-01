@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 
 import boto3
 import pytest
+from botocore.exceptions import ClientError
 from moto import mock_aws
 
 import aws_checks as ac
@@ -100,6 +101,7 @@ def test_whole_run_against_a_simulated_account(session):
     seen = {(f.check, f.resource.split("/")[-1].split(" ")[0]) for f in findings}
     assert ("open-security-group", group) in seen
     assert ("s3-public-access", "open-bucket") in seen
+    assert [f.severity for f in findings if f.resource == "open-bucket"] == ["HIGH"]
     assert ("s3-public-access", "blocked-bucket") not in seen
     assert ("missing-mfa", "sam") in seen
 
@@ -110,7 +112,46 @@ def test_account_wide_block_covers_every_bucket(session):
     control = session.client("s3control")
     control.put_public_access_block(AccountId=account, PublicAccessBlockConfiguration={
         name: True for name in ac.S3_SETTINGS})
-    assert ac.check_s3(session.client("s3"), control, account) == []
+    assert ac.check_s3(session.client("s3"), control, account, []) == []
+
+
+def test_account_and_bucket_settings_add_up(session):
+    s3, control = session.client("s3"), session.client("s3control")
+    account = session.client("sts").get_caller_identity()["Account"]
+    first, *rest = ac.S3_SETTINGS
+    control.put_public_access_block(AccountId=account, PublicAccessBlockConfiguration={first: True})
+    for name, on in (("the-rest", rest), ("only-one", rest[:1])):
+        s3.create_bucket(Bucket=name)
+        s3.put_public_access_block(Bucket=name, PublicAccessBlockConfiguration={k: k in on for k in ac.S3_SETTINGS})
+    found = {f.resource: f.detail for f in ac.check_s3(s3, control, account, [])}
+    assert "the-rest" not in found
+    assert found["only-one"] == f"Block Public Access is off for: {', '.join(rest[1:])}"
+
+
+class Locked:
+    """An S3 client that AWS refuses for one bucket, as a bucket policy with a deny does."""
+
+    def __init__(self, s3, bucket):
+        self.s3, self.bucket = s3, bucket
+
+    def __getattr__(self, name):
+        return getattr(self.s3, name)
+
+    def get_public_access_block(self, Bucket):
+        if Bucket == self.bucket:
+            raise ClientError({"Error": {"Code": "AccessDenied", "Message": "no"}}, "GetPublicAccessBlock")
+        return self.s3.get_public_access_block(Bucket=Bucket)
+
+
+def test_one_locked_bucket_does_not_hide_the_others(session):
+    s3 = session.client("s3")
+    for name in ("a-locked", "b-open"):
+        s3.create_bucket(Bucket=name)
+        s3.delete_public_access_block(Bucket=name)
+    account, not_checked = session.client("sts").get_caller_identity()["Account"], []
+    found = ac.check_s3(Locked(s3, "a-locked"), session.client("s3control"), account, not_checked)
+    assert [f.resource for f in found] == [f"account {account}", "b-open"]
+    assert len(not_checked) == 1 and not_checked[0].startswith("S3 bucket a-locked: AccessDenied")
 
 
 def test_a_failed_check_is_reported_and_the_rest_still_run(session, monkeypatch):
@@ -119,3 +160,16 @@ def test_a_failed_check_is_reported_and_the_rest_still_run(session, monkeypatch)
     monkeypatch.setattr(ac, "check_s3", refuse)
     _, errors = ac.run_checks(session, ["us-east-1"], 90)
     assert len(errors) == 1 and errors[0].startswith("S3 public access")
+
+
+@pytest.mark.parametrize("findings, errors, code", [
+    ([], [], 0),
+    ([ac.Finding("c", "HIGH", "r", "d")], [], 1),
+    ([ac.Finding("c", "HIGH", "r", "d")], ["S3: AccessDenied"], 2),
+    ([], ["S3: AccessDenied"], 2),
+])
+def test_the_exit_code(monkeypatch, capsys, findings, errors, code):
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    monkeypatch.setattr(ac, "run_checks", lambda *_: (findings, errors))
+    assert ac.main(["--region", "us-east-1"]) == code
+    assert ("NOT CHECKED" in capsys.readouterr().err) == bool(errors)

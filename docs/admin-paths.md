@@ -18,9 +18,10 @@ Every answer is yes, no or **maybe**. A policy that only works with MFA, or from
 | Let yourself into a role | `iam:UpdateAssumeRolePolicy` on it |
 | Borrow a role through a service | `iam:PassRole` on it, plus starting a Lambda function or an EC2 server |
 
-Two details are easy to get wrong:
+Three details are easy to get wrong:
 
 - **Trust by name and trust by account are different.** If a role trusts `user/sam`, Sam needs no other permission. If it trusts the whole account, Sam needs `sts:AssumeRole` too.
+- **A trust policy can use wildcards and can refuse people.** `sts:*` lets somebody in just like `sts:AssumeRole` does, and a deny beats both.
 - **`iam:PassRole` is often limited to one service.** Being allowed to pass a role to Lambda doesn't help you start a server with it.
 
 ## 3. Join the steps up
