@@ -30,12 +30,12 @@ class Account:
         if statements:
             self.iam.put_user_policy(UserName=name, PolicyName="own", PolicyDocument=doc(*statements))
 
-    def role(self, name, *statements, service=None, aws=None, condition=None):
+    def role(self, name, *statements, service=None, aws=None, condition=None, action="sts:AssumeRole", also=None):
         principal = {"Service": service} if service else {"AWS": aws}
-        trust = {"Effect": "Allow", "Principal": principal, "Action": "sts:AssumeRole"}
+        trust = {"Effect": "Allow", "Principal": principal, "Action": action}
         if condition:
             trust["Condition"] = condition
-        self.iam.create_role(RoleName=name, AssumeRolePolicyDocument=doc(trust))
+        self.iam.create_role(RoleName=name, AssumeRolePolicyDocument=doc(trust, *([also] if also else [])))
         if statements:
             self.iam.put_role_policy(RoleName=name, PolicyName="own", PolicyDocument=doc(*statements))
 
@@ -120,8 +120,9 @@ def test_joining_the_admin_group(account):
 def test_starting_a_server_with_the_admin_role(account):
     account.user("dev", allow("ec2:RunInstances"), allow("iam:PassRole", f"arn:aws:iam::{ME}:role/boss"))
     account.user("half", allow("ec2:RunInstances"))
+    account.user("other-half", allow("iam:PassRole"))
     assert "start a server as boss" in account.steps("user dev")[0]
-    assert "user half" not in account.paths()
+    assert list(account.paths()) == ["user dev"]
 
 
 def test_pass_role_limited_to_another_service_is_safe(account):
@@ -154,6 +155,21 @@ def test_a_role_that_trusts_you_by_name_does_not(account):
     assert list(account.paths()) == ["user sam"]
 
 
+@pytest.mark.parametrize("action", ["sts:*", "*", "sts:Assume*"])
+def test_a_role_can_trust_with_a_wildcard(account, action):
+    account.user("sam")
+    account.role("admin", ALL, aws=f"arn:aws:iam::{ME}:user/sam", action=action)
+    assert list(account.paths()) == ["user sam"]
+
+
+@pytest.mark.parametrize("condition, left", [(None, {}), ({"Bool": {"aws:MultiFactorAuthPresent": "false"}}, {"user sam": False})])
+def test_a_role_can_refuse_somebody(account, condition, left):
+    account.user("sam", allow("sts:AssumeRole"))
+    refuse = {"Effect": "Deny", "Principal": {"AWS": f"arn:aws:iam::{ME}:user/sam"}, "Action": "sts:AssumeRole"}
+    account.role("admin", ALL, aws=f"arn:aws:iam::{ME}:root", also=refuse | ({"Condition": condition} if condition else {}))
+    assert {who: p["sure"] for who, p in account.paths().items()} == left
+
+
 def test_a_condition_makes_it_a_maybe(account):
     account.user("sam")
     account.role("admin", ALL, aws=f"arn:aws:iam::{ME}:user/sam", condition={"Bool": {"aws:MultiFactorAuthPresent": "true"}})
@@ -184,6 +200,12 @@ def test_a_permissions_boundary_stops_it(account):
     assert found["paths"] == []
     found = report(*read_account(WithBoundary(account.iam, "boxed-admin", limit)))
     assert found["admins"] == ["role boss"]
+
+
+def test_an_admin_held_to_less_than_everything_is_not_an_admin(account):
+    limit = account.policy("limit", allow("iam:*"))
+    account.user("boxed-admin", ALL)
+    assert report(*read_account(WithBoundary(account.iam, "boxed-admin", limit)))["admins"] == ["role boss"]
 
 
 def test_two_people_who_can_become_each_other_do_not_loop_for_ever(account):

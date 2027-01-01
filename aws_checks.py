@@ -33,6 +33,11 @@ def error_code(exc):
     return getattr(exc, "response", {}).get("Error", {}).get("Code", "")
 
 
+def problem(name, exc):
+    """One line on a check that couldn't run."""
+    return f"{name}: {error_code(exc) or type(exc).__name__}: {exc}"
+
+
 # 1. Security groups ---------------------------------------------------------
 
 def exposed_services(rule):
@@ -84,7 +89,8 @@ def _policy_is_public(s3, bucket):
         return False
 
 
-def check_s3(s3, s3control, account_id):
+def check_s3(s3, s3control, account_id, not_checked):
+    """The findings. Buckets that can't be read are added to not_checked, and the rest still count."""
     account = _block_settings(s3control.get_public_access_block, AccountId=account_id)
     if all(account.values()):
         return []  # The account setting covers every bucket.
@@ -92,20 +98,23 @@ def check_s3(s3, s3control, account_id):
     findings = [Finding("s3-public-access", "MEDIUM", f"account {account_id}",
                         f"account-wide Block Public Access is off for: {missing}")]
     for bucket in s3.list_buckets()["Buckets"]:
-        name = bucket["Name"]
-        own = _block_settings(s3.get_public_access_block, Bucket=name)
-        # AWS applies the stricter of the account and bucket settings.
-        effective = {k: account[k] or own[k] for k in S3_SETTINGS}
-        if all(effective.values()):
-            continue
-        if _policy_is_public(s3, name) and not effective["RestrictPublicBuckets"]:
-            findings.append(Finding("s3-public-access", "HIGH", name,
-                                    "bucket policy allows public access"))
-        else:
-            off = ", ".join(k for k in S3_SETTINGS if not effective[k])
-            findings.append(Finding("s3-public-access", "MEDIUM", name,
-                                    f"Block Public Access is off for: {off}"))
+        try:
+            findings += check_bucket(s3, bucket["Name"], account)
+        except Exception as exc:  # A bucket's own policy can lock everybody out of it.
+            not_checked.append(problem(f"S3 bucket {bucket['Name']}", exc))
     return findings
+
+
+def check_bucket(s3, name, account):
+    own = _block_settings(s3.get_public_access_block, Bucket=name)
+    # AWS applies the stricter of the account and bucket settings.
+    effective = {k: account[k] or own[k] for k in S3_SETTINGS}
+    if all(effective.values()):
+        return []
+    if not effective["RestrictPublicBuckets"] and _policy_is_public(s3, name):
+        return [Finding("s3-public-access", "HIGH", name, "bucket policy allows public access")]
+    off = ", ".join(k for k in S3_SETTINGS if not effective[k])
+    return [Finding("s3-public-access", "MEDIUM", name, f"Block Public Access is off for: {off}")]
 
 
 # 3 and 4. IAM credential report --------------------------------------------
@@ -186,19 +195,19 @@ def run_checks(session, regions, days, now=None):
         rows = credential_report(session.client("iam"))
         return check_unused_credentials(rows, days, now) + check_mfa(rows)
 
+    findings, errors = [], []
     jobs = [(f"security groups in {r}",
              lambda r=r: check_security_groups(session.client("ec2", region_name=r), r))
             for r in regions]
     jobs.append(("S3 public access", lambda: check_s3(
-        session.client("s3"), session.client("s3control", region_name=regions[0]), account_id)))
+        session.client("s3"), session.client("s3control", region_name=regions[0]), account_id, errors)))
     jobs.append(("IAM credentials", iam_checks))
 
-    findings, errors = [], []
     for name, job in jobs:
         try:
             findings += job()
         except Exception as exc:  # One failed check must not hide the others.
-            errors.append(f"{name}: {error_code(exc) or type(exc).__name__}: {exc}")
+            errors.append(problem(name, exc))
     findings.sort(key=lambda f: (f.severity != "HIGH", f.check, f.resource))
     return findings, errors
 

@@ -156,16 +156,26 @@ def read_account(iam):
 def trusts(role, who):
     """How a role's trust policy treats a user or role: 'by name', 'by account' or not at all (None)."""
     account = who.arn.split(":")[4]
+    found, deny = {"by name": NO, "by account": NO}, NO
     for s in role.trust:
-        if s["Effect"] != "Allow" or "sts:assumerole" not in [a.lower() for a in as_list(s.get("Action"))]:
+        if not any(matches(a.lower(), "sts:assumerole") for a in as_list(s.get("Action"))):
             continue
         principal = s.get("Principal", {})
         names = ["*"] if principal == "*" else as_list(principal.get("AWS"))
-        sure = YES if not s.get("Condition") else MAYBE
         if who.arn in names:
-            return "by name", sure
-        if {"*", account, f"arn:aws:iam::{account}:root"} & set(names):
-            return "by account", sure
+            how = "by name"
+        elif {"*", account, f"arn:aws:iam::{account}:root"} & set(names):
+            how = "by account"
+        else:
+            continue
+        sure = MAYBE if s.get("Condition") else YES
+        if s["Effect"] == "Deny":
+            deny = strongest(deny, sure)
+        else:
+            found[how] = strongest(found[how], sure)
+    for how, sure in found.items():
+        if sure != NO and deny != YES:
+            return how, weakest(sure, MAYBE if deny == MAYBE else YES)
     return None, NO
 
 
