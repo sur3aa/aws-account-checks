@@ -4,7 +4,36 @@
 
 [![tests](https://github.com/sur3aa/aws-account-checks/actions/workflows/tests.yml/badge.svg)](https://github.com/sur3aa/aws-account-checks/actions/workflows/tests.yml)
 
-A small Python tool that looks for four common security gaps in an AWS account. It only reads settings and never changes anything.
+Two read-only tools for a small AWS account:
+
+- **`aws_checks.py`** looks for four common gaps, such as SSH open to the internet.
+- **`admin_paths.py`** answers a harder question: who isn't an admin today, but could make themselves one?
+
+Neither ever changes anything.
+
+## Who could become admin?
+
+Permissions that look harmless alone can add up. Here the intern can only do one thing, switch to a role called `deployer`:
+
+```text
+$ python admin_paths.py
+Already admin: user boss-person, role boss
+
+role deployer can become admin:
+  1. make an access key for boss-person (iam:CreateAccessKey)
+
+user intern can become admin:
+  1. switch to the role deployer (sts:AssumeRole)
+  2. make an access key for boss-person (iam:CreateAccessKey)
+
+2 path(s) to admin found
+```
+
+It reads every user, group, role and policy, works out what each one can really do, and finds the shortest chain. It says "might" when the answer depends on something like MFA. It lists the steps and never tries them.
+
+[How it works, and what it can miss](docs/admin-paths.md)
+
+## The four checks
 
 | Check | What it reports |
 | --- | --- |
@@ -20,11 +49,12 @@ You need Python 3.10 or later and AWS credentials that the AWS CLI can use.
 ```bash
 pip install -r requirements.txt
 python aws_checks.py --region ap-southeast-2
+python admin_paths.py
 ```
 
 Add `--region` again for each extra region, `--days 30` to change the unused limit, or `--json` for machine-readable output.
 
-Example output, from a simulated account:
+Example output from `aws_checks.py`, on a simulated account:
 
 ```text
 HIGH    missing-mfa          sam: can sign in to the console without MFA
@@ -47,6 +77,7 @@ The exit code is `0` for no findings, `1` for findings and `2` if any check coul
     "Action": [
       "ec2:DescribeSecurityGroups",
       "iam:GenerateCredentialReport",
+      "iam:GetAccountAuthorizationDetails",
       "iam:GetCredentialReport",
       "s3:GetAccountPublicAccessBlock",
       "s3:GetBucketPolicyStatus",
@@ -60,7 +91,7 @@ The exit code is `0` for no findings, `1` for findings and `2` if any check coul
 
 ## Limits
 
-- The tests use [moto](https://github.com/getmoto/moto), which simulates AWS. The tool has not been run on a live account yet.
+- The tests use [moto](https://github.com/getmoto/moto), which simulates AWS. Neither tool has been run on a live account yet.
 - It does not look at S3 access control lists, network ACLs or whether an open security group is attached to anything.
 - It is a quick check and does not replace AWS Security Hub or a proper review.
 
