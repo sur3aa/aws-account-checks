@@ -37,7 +37,7 @@ It reads every user, group, role and policy, works out what each one can really 
 
 | Check | What it reports |
 | --- | --- |
-| Security groups | SSH, RDP or all traffic open to the whole internet |
+| Security groups | SSH, RDP or all traffic open to the internet, or to a large part of it such as `128.0.0.0/1` |
 | S3 | Block Public Access not fully on, and bucket policies that allow public access |
 | Unused credentials | Passwords and access keys not used for 90 days, and any root access key |
 | MFA | Console users, or the root user, without MFA |
@@ -65,7 +65,7 @@ MEDIUM  s3-public-access     account 123456789012: account-wide Block Public Acc
 4 finding(s), 0 check(s) could not run
 ```
 
-The exit code is `0` for no findings, `1` for findings and `2` if any check could not run. A check that fails is listed as not checked, so a missing permission never looks like a clean result. One bucket that locks you out is listed the same way, and the other buckets are still checked.
+The exit code of both tools is `0` for no findings, `1` for findings and `2` if something could not be checked, such as after your sign-in has expired. A check that fails is listed as not checked, so a missing permission never looks like a clean result. One bucket that locks you out is listed the same way, and the other buckets are still checked.
 
 ## Permissions it needs
 
@@ -92,7 +92,7 @@ The exit code is `0` for no findings, `1` for findings and `2` if any check coul
 ## Limits
 
 - The tests use [moto](https://github.com/getmoto/moto), which simulates AWS. Neither tool has been run on a live account yet.
-- It does not look at S3 access control lists, network ACLs or whether an open security group is attached to anything.
+- It does not look at S3 access control lists, prefix lists in security groups, network ACLs or whether an open security group is attached to anything.
 - It is a quick check and does not replace AWS Security Hub or a proper review.
 
 ## Run the tests
@@ -103,6 +103,6 @@ python -m pytest
 python tests/break_it.py
 ```
 
-A security check that quietly stops working looks the same as a safe account. So `break_it.py` puts 38 faults into the code, one at a time, such as forgetting IPv6 or ignoring a deny, and makes sure the tests fail for each. The first time, they missed six.
+A security check that quietly stops working looks the same as a safe account. So `break_it.py` puts 58 faults into the code, one at a time, such as forgetting IPv6 or ignoring a deny, and makes sure the tests fail for each.
 
 MIT licence.

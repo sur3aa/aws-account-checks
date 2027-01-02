@@ -4,10 +4,11 @@ Reads every user, group, role and policy in one go, works out what each can do, 
 the shortest chain of steps from each one to full control. It never tries any of the steps.
 """
 import argparse
+import heapq
 import json
+import re
 import sys
-from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 
 YES, MAYBE, NO = "yes", "maybe", "no"
@@ -39,17 +40,44 @@ def condition_holds(condition, context):
     return answer
 
 
-def applies(statement, action, resource, context):
+def fill_in(pattern, context):
+    """Put the real values into ${aws:username} and the like, as (pattern, whether that is certain)."""
+    sure = YES
+
+    def value(found):
+        nonlocal sure
+        name = found[1].strip().lower()
+        if name == "aws:username":
+            return context.get(name) or "\0"  # a role has no user name, so it never matches
+        sure = MAYBE
+        return "*"
+    return re.sub(r"\$\{([^}]*)\}", value, pattern), sure
+
+
+def covers(patterns, resource, context):
+    answer = NO
+    for pattern in as_list(patterns):
+        filled, sure = fill_in(pattern, context)
+        if matches(filled, resource):
+            answer = strongest(answer, sure)
+    return answer
+
+
+def names_action(statement, action):
     action = action.lower()
     if "NotAction" in statement:
-        hit = not any(matches(a.lower(), action) for a in as_list(statement["NotAction"]))
-    else:
-        hit = any(matches(a.lower(), action) for a in as_list(statement.get("Action")))
+        return not any(matches(a.lower(), action) for a in as_list(statement["NotAction"]))
+    return any(matches(a.lower(), action) for a in as_list(statement.get("Action")))
+
+
+def applies(statement, action, resource, context):
+    if not names_action(statement, action):
+        return NO
     if "NotResource" in statement:
-        hit = hit and not any(matches(r, resource) for r in as_list(statement["NotResource"]))
+        hit = {YES: NO, MAYBE: MAYBE, NO: YES}[covers(statement["NotResource"], resource, context)]
     else:
-        hit = hit and any(matches(r, resource) for r in as_list(statement.get("Resource")))
-    return condition_holds(statement.get("Condition"), context) if hit else NO
+        hit = covers(statement.get("Resource"), resource, context)
+    return weakest(hit, condition_holds(statement.get("Condition"), context))
 
 
 def decide(statements, action, resource, context=None):
@@ -78,6 +106,14 @@ def weakest(*answers):
 # The account -----------------------------------------------------------------
 
 @dataclass
+class Group:
+    arn: str
+    name: str
+    statements: list
+    policies: set
+
+
+@dataclass
 class Identity:
     arn: str
     kind: str                     # "user" or "role"
@@ -86,8 +122,16 @@ class Identity:
     boundary: list | None = None  # a limit on top: an action must be allowed here as well
     policies: set = field(default_factory=set)
     trust: list = field(default_factory=list)
+    groups: set = field(default_factory=set)
+    old_versions: dict = field(default_factory=dict)  # earlier versions of its policies, by policy
+    changed: str = ""             # what it did to its own permissions earlier in a chain
+
+    @property
+    def context(self):
+        return {"aws:username": self.name} if self.kind == "user" else {}
 
     def can(self, action, resource, context=None):
+        context = self.context | (context or {})
         answer = decide(self.statements, action, resource, context)
         if self.boundary is not None:
             answer = weakest(answer, decide(self.boundary, action, resource, context))
@@ -96,7 +140,7 @@ class Identity:
     @property
     def is_admin(self):
         def everything(statements):
-            return any(s["Effect"] == "Allow" and "*" in as_list(s.get("Action")) and "*" in as_list(s.get("Resource"))
+            return any(s["Effect"] == "Allow" and {"*", "*:*"} & set(as_list(s.get("Action"))) and "*" in as_list(s.get("Resource"))
                        and not s.get("Condition") for s in statements)
         # A deny that covers changing your own access makes "everything" mean much less.
         return (everything(self.statements) and (self.boundary is None or everything(self.boundary))
@@ -123,6 +167,9 @@ def read_account(iam):
                 return statements_of(version["Document"])
         raise LookupError(f"AWS didn't return the policy {arn}")
 
+    def older(arn):
+        return [statements_of(v["Document"]) for v in policies[arn]["PolicyVersionList"] if not v["IsDefaultVersion"]]
+
     def gather(detail, inline):
         found, attached = [], {p["PolicyArn"] for p in detail.get("AttachedManagedPolicies", [])}
         for p in detail.get(inline, []):
@@ -135,26 +182,32 @@ def read_account(iam):
         limit = detail.get("PermissionsBoundary", {}).get("PermissionsBoundaryArn")
         return managed(limit) if limit else None
 
+    def identity(detail, kind, name, statements, attached, **more):
+        return Identity(detail["Arn"], kind, name, statements, boundary(detail), attached,
+                        old_versions={arn: older(arn) for arn in attached if not owned_by_aws(arn)}, **more)
+
+    groups = {name: Group(g["Arn"], name, *gather(g, "GroupPolicyList")) for name, g in groups.items()}
     identities = []
     for u in users:
         statements, attached = gather(u, "UserPolicyList")
-        for name in u.get("GroupList", []):
-            more, also = gather(groups[name], "GroupPolicyList")
-            statements, attached = statements + more, attached | also
-        identities.append(Identity(u["Arn"], "user", u["UserName"], statements, boundary(u), attached))
+        member_of = [groups[name] for name in u.get("GroupList", [])]
+        for group in member_of:
+            statements, attached = statements + group.statements, attached | group.policies
+        identities.append(identity(u, "user", u["UserName"], statements, attached, groups={g.arn for g in member_of}))
     for r in roles:
-        statements, attached = gather(r, "RolePolicyList")
-        identities.append(Identity(r["Arn"], "role", r["RoleName"], statements, boundary(r), attached,
-                                   statements_of(r["AssumeRolePolicyDocument"])))
-    admin_groups = [g["Arn"] for g in groups.values()
-                    if Identity(g["Arn"], "group", g["GroupName"], gather(g, "GroupPolicyList")[0]).is_admin]
-    return identities, admin_groups
+        identities.append(identity(r, "role", r["RoleName"], *gather(r, "RolePolicyList"),
+                                   trust=statements_of(r["AssumeRolePolicyDocument"])))
+    return identities, list(groups.values())
+
+
+def owned_by_aws(arn):
+    return ":iam::aws:" in arn  # nobody in the account can edit these
 
 
 # One step --------------------------------------------------------------------
 
 def trusts(role, who):
-    """How a role's trust policy treats a user or role: 'by name', 'by account' or not at all (None)."""
+    """How sure it is that a role trusts a user or role, as (by name, by account)."""
     account = who.arn.split(":")[4]
     found, deny = {"by name": NO, "by account": NO}, NO
     for s in role.trust:
@@ -173,10 +226,8 @@ def trusts(role, who):
             deny = strongest(deny, sure)
         else:
             found[how] = strongest(found[how], sure)
-    for how, sure in found.items():
-        if sure != NO and deny != YES:
-            return how, weakest(sure, MAYBE if deny == MAYBE else YES)
-    return None, NO
+    limit = {YES: NO, MAYBE: MAYBE, NO: YES}[deny]
+    return weakest(found["by name"], limit), weakest(found["by account"], limit)
 
 
 def trusts_service(role, service):
@@ -184,25 +235,86 @@ def trusts_service(role, service):
                for s in role.trust if isinstance(s.get("Principal"), dict))
 
 
-SERVICES = {"lambda.amazonaws.com": (("lambda:CreateFunction", "lambda:InvokeFunction"), "run a Lambda function as"),
-            "ec2.amazonaws.com": (("ec2:RunInstances",), "start a server as")}
+def regions_and_names(who, service):
+    """Regions and names that the policies mention for a service, plus one of each that they don't."""
+    regions, names = {"any"}, {"any"}
+    for s in who.statements + (who.boundary or []):
+        for pattern in as_list(s.get("Resource")):
+            parts = fill_in(pattern, who.context)[0].replace("*", "any").replace("?", "x").split(":")
+            if len(parts) > 5 and parts[2] == service:
+                regions.add(parts[3])
+                names.add(parts[-1])
+    return sorted(regions), sorted(names)
 
 
-def grants_itself_admin(who, admin_groups):
-    """Ways to change your own permissions, as (how, sure) pairs."""
-    # A boundary still applies to whatever you give yourself, so these don't lead to admin.
-    if who.boundary is not None:
+def can_run_lambda(who):
+    """Create a function and run it. Both have to be allowed on the same function."""
+    account, (regions, names) = who.arn.split(":")[4], regions_and_names(who, "lambda")
+    functions = [f"arn:aws:lambda:{region}:{account}:function:{name}" for region in regions for name in names]
+    return strongest(*(weakest(who.can("lambda:CreateFunction", f), who.can("lambda:InvokeFunction", f)) for f in functions))
+
+
+def can_start_server(who):
+    """Starting a server touches several things. MAYBE when only some of them are allowed by any name."""
+    account, answer = who.arn.split(":")[4], NO
+    for region in regions_and_names(who, "ec2")[0]:
+        server = who.can("ec2:RunInstances", f"arn:aws:ec2:{region}:{account}:instance/any")
+        rest = [who.can("ec2:RunInstances", f"arn:aws:ec2:{region}:{account}:{kind}/any")
+                for kind in ("network-interface", "security-group", "subnet", "volume")]
+        rest.append(who.can("ec2:RunInstances", f"arn:aws:ec2:{region}::image/any"))
+        answer = strongest(answer, weakest(server, YES if weakest(*rest) == YES else MAYBE))
+    return answer
+
+
+SERVICES = {"lambda.amazonaws.com": (can_run_lambda, "run a Lambda function as", "lambda:CreateFunction, lambda:InvokeFunction"),
+            "ec2.amazonaws.com": (can_start_server, "start a server as", "ec2:RunInstances")}
+
+
+def makes_admin(who, target):
+    """Ways for one identity to give another, or itself, full control, as (how, sure) pairs."""
+    # A boundary still applies to whatever the target is given, so these don't lead to admin.
+    if target.boundary is not None:
         return
-    title = who.kind.capitalize()
-    yield f"attach an admin policy to itself (iam:Attach{title}Policy)", who.can(f"iam:Attach{title}Policy", who.arn)
-    yield f"write itself a new policy (iam:Put{title}Policy)", who.can(f"iam:Put{title}Policy", who.arn)
-    for arn in sorted(who.policies):
-        if ":iam::aws:" not in arn:  # nobody can edit the policies AWS owns
-            yield (f"rewrite {arn.split('/')[-1]}, a policy it already has (iam:CreatePolicyVersion)",
+    title, me = target.kind.capitalize(), who.arn == target.arn
+    name = f"the {target.kind} {target.name}"
+    yield (f"attach an admin policy to {'itself' if me else name} (iam:Attach{title}Policy)",
+           who.can(f"iam:Attach{title}Policy", target.arn))
+    yield (f"write {'itself a new policy' if me else 'a new policy for ' + name} (iam:Put{title}Policy)",
+           who.can(f"iam:Put{title}Policy", target.arn))
+    for arn in sorted(target.policies):
+        if not owned_by_aws(arn):
+            yield (f"rewrite {arn.split('/')[-1]}, a policy {'it already' if me else name} has (iam:CreatePolicyVersion)",
                    who.can("iam:CreatePolicyVersion", arn))
-    if who.kind == "user":
-        for group in admin_groups:
-            yield f"join the group {group.split('/')[-1]} (iam:AddUserToGroup)", who.can("iam:AddUserToGroup", group)
+    for arn in sorted(target.groups):
+        for action in ("iam:AttachGroupPolicy", "iam:PutGroupPolicy"):
+            yield (f"give the group {arn.split('/')[-1]} an admin policy, with {'itself' if me else name} in it ({action})",
+                   who.can(action, arn))
+
+
+def changes(who, target, groups):
+    """Ways to change what an identity can do without choosing the policy, as (how, sure, the identity afterwards)."""
+    me = who.arn == target.arn
+    if target.kind == "user":
+        for g in groups:
+            if g.arn not in target.groups:
+                yield (f"{'join' if me else f'add {target.name} to'} the group {g.name} (iam:AddUserToGroup)",
+                       who.can("iam:AddUserToGroup", g.arn),
+                       replace(target, statements=target.statements + g.statements, groups=target.groups | {g.arn},
+                               policies=target.policies | g.policies, changed=g.arn))
+    for arn, versions in sorted(target.old_versions.items()):
+        for n, old in enumerate(versions):
+            yield (f"go back to an older version of {arn.split('/')[-1]} (iam:SetDefaultPolicyVersion)",
+                   who.can("iam:SetDefaultPolicyVersion", arn),
+                   replace(target, statements=target.statements + old, changed=f"{arn} {n}"))
+
+
+def trusted_by_name(who, role):
+    """Named in the trust policy, so no permission of its own is needed. Only a limit stops it."""
+    denies = [s for s in who.statements + (who.boundary or []) if s["Effect"] == "Deny"]
+    answer = decide([{"Effect": "Allow", "Action": "*", "Resource": "*"}] + denies, "sts:AssumeRole", role.arn, who.context)
+    if who.kind == "role" and who.boundary is not None:  # for a role, the boundary has to allow it too
+        answer = weakest(answer, decide(who.boundary, "sts:AssumeRole", role.arn, who.context))
+    return answer
 
 
 def becomes(who, other):
@@ -212,51 +324,65 @@ def becomes(who, other):
         yield (f"set a password for {other.name} (iam:CreateLoginProfile or UpdateLoginProfile)",
                strongest(who.can("iam:CreateLoginProfile", other.arn), who.can("iam:UpdateLoginProfile", other.arn)))
         return
-    how, sure = trusts(other, who)
-    if how == "by name":
-        # Named in the trust policy, so no permission of its own is needed. Only a deny stops it.
-        blocked = decide([{"Effect": "Allow", "Action": "*", "Resource": "*"}]
-                         + [s for s in who.statements if s["Effect"] == "Deny"], "sts:AssumeRole", other.arn)
-        yield f"switch to the role {other.name} (sts:AssumeRole)", weakest(sure, blocked)
-    elif how == "by account":
-        yield f"switch to the role {other.name} (sts:AssumeRole)", weakest(sure, who.can("sts:AssumeRole", other.arn))
+    by_name, by_account = trusts(other, who)
+    yield (f"switch to the role {other.name} (sts:AssumeRole)",
+           strongest(weakest(by_name, trusted_by_name(who, other)),
+                     weakest(by_account, who.can("sts:AssumeRole", other.arn))))
     yield (f"let itself into the role {other.name} (iam:UpdateAssumeRolePolicy)",
            who.can("iam:UpdateAssumeRolePolicy", other.arn))
-    for service, (actions, words) in SERVICES.items():
+    for service, (can_use, words, actions) in SERVICES.items():
         if trusts_service(other, service):
             passed = who.can("iam:PassRole", other.arn, {"iam:passedtoservice": service})
-            yield (f"{words} {other.name} (iam:PassRole, {', '.join(actions)})",
-                   weakest(passed, *(who.can(a, "*") for a in actions)))
+            yield f"{words} {other.name} (iam:PassRole, {actions})", weakest(passed, can_use(who))
 
 
 # Chains of steps -------------------------------------------------------------
 
-def find_path(start, identities, admin_groups):
+def next_steps(who, identities, groups, accepted):
+    """What one identity can do next, as (steps, who it is then). None means it has full control."""
+    for how, sure in makes_admin(who, who):
+        if sure in accepted:
+            yield [how], None
+    if not who.changed:  # one change each is enough, and keeps the search small
+        for how, sure, after in changes(who, who, groups):
+            if sure in accepted:
+                yield [how], after
+    for other in identities:
+        if other.arn == who.arn:
+            continue
+        way_in = next((how for how, sure in becomes(who, other) if sure in accepted), None)
+        if not way_in:
+            continue
+        yield [way_in], other
+        if not other.is_admin:
+            for how, sure in [*makes_admin(who, other), *((h, s) for h, s, after in changes(who, other, groups) if after.is_admin)]:
+                if sure in accepted:
+                    yield [how, way_in], None
+                    break
+
+
+def find_path(start, identities, groups):
     """The shortest chain from one identity to admin, as (steps, sure), or None. Certain chains win."""
     for accepted in ((YES,), (YES, MAYBE)):
-        queue, seen = deque([(start, [])]), {start.arn}
+        queue, done, n = [(0, 0, [], start)], set(), 0
         while queue:
-            who, steps = queue.popleft()
-            if who.is_admin:
+            _, _, steps, who = heapq.heappop(queue)
+            if who is None or who.is_admin:
                 return steps, accepted[-1]
-            for how, sure in grants_itself_admin(who, admin_groups):
-                if sure in accepted:
-                    return steps + [how], accepted[-1]
-            for other in identities:
-                if other.arn not in seen:
-                    for how, sure in becomes(who, other):
-                        if sure in accepted:
-                            seen.add(other.arn)
-                            queue.append((other, steps + [how]))
-                            break
+            if (who.arn, who.changed) in done:
+                continue
+            done.add((who.arn, who.changed))
+            for more, then in next_steps(who, identities, groups, accepted):
+                n += 1
+                heapq.heappush(queue, (len(steps + more), n, steps + more, then))
     return None
 
 
-def report(identities, admin_groups):
+def report(identities, groups):
     admins = [i for i in identities if i.is_admin]
     paths = []
     for who in identities:
-        if not who.is_admin and (found := find_path(who, identities, admin_groups)):
+        if not who.is_admin and (found := find_path(who, identities, groups)):
             paths.append({"who": f"{who.kind} {who.name}", "sure": found[1] == YES, "steps": found[0]})
     return {"admins": [f"{a.kind} {a.name}" for a in admins], "paths": sorted(paths, key=lambda p: (not p["sure"], p["who"]))}
 
@@ -268,7 +394,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     import boto3
-    result = report(*read_account(boto3.Session(profile_name=args.profile).client("iam")))
+    try:
+        account = read_account(boto3.Session(profile_name=args.profile).client("iam"))
+    except Exception as exc:  # No access, or an expired sign-in, must not look like an answer.
+        print(f"NOT CHECKED  {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+    result = report(*account)
     if args.json:
         print(json.dumps(result, indent=2))
     else:

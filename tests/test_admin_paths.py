@@ -258,6 +258,20 @@ def test_a_server_permission_that_names_resources_is_a_maybe(account):
     assert account.paths()["user dev"]["sure"] is False
 
 
+def test_a_server_permission_cancelled_by_a_deny_is_a_no(account):
+    account.user("dev", ALL, {"Effect": "Deny", "Action": "iam:*", "NotResource": f"arn:aws:iam::{ME}:role/boss"},
+                 {"Effect": "Deny", "Action": "ec2:RunInstances", "Resource": "arn:aws:ec2:*:*:instance/*"},
+                 {"Effect": "Deny", "Action": ["iam:Update*", "iam:Attach*", "iam:Create*"], "Resource": "*"})
+    assert account.paths() == {}
+
+
+def test_the_shortest_chain_is_the_one_shown(account):
+    account.role("a-detour", allow("iam:PutRolePolicy"), aws=f"arn:aws:iam::{ME}:user/sam")
+    account.role("z-direct", ALL, aws=f"arn:aws:iam::{ME}:user/sam")
+    account.user("sam", allow("iam:AttachRolePolicy", f"arn:aws:iam::{ME}:role/a-detour"))
+    assert account.steps("user sam") == ["switch to the role z-direct (sts:AssumeRole)"]
+
+
 def test_another_way_to_write_everything(account):
     account.user("sam", allow("*:*"))
     assert "user sam" in report(*read_account(account.iam))["admins"]
