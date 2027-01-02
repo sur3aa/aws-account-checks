@@ -33,14 +33,21 @@ def row(user="sam", **changes):
     (rule(first=443, last=443), []),
     (rule(cidr="10.0.0.0/8"), []),
     (rule(protocol="udp"), []),
+    (rule(cidr="128.0.0.0/1"), ["SSH (22)"]),    # half the internet, and its other half is often the next rule
+    (rule(cidr="203.0.113.0/24"), []),
 ])
 def test_exposed_services(given, expected):
     assert ac.exposed_services(given) == expected
 
 
-def test_ipv6_anywhere_counts():
-    r = {**rule(), "IpRanges": [], "Ipv6Ranges": [{"CidrIpv6": "::/0"}]}
-    assert ac.exposed_services(r) == ["SSH (22)"]
+@pytest.mark.parametrize("cidr, expected", [
+    ("::/0", ["SSH (22)"]),
+    ("2000::/3", ["SSH (22)"]),    # every public IPv6 address there is
+    ("fc00::/7", []),              # private addresses
+    ("2001:db8::/32", []),
+])
+def test_ipv6_anywhere_counts(cidr, expected):
+    assert ac.exposed_services({**rule(), "IpRanges": [], "Ipv6Ranges": [{"CidrIpv6": cidr}]}) == expected
 
 
 def test_unused_and_recent_credentials():
@@ -160,6 +167,14 @@ def test_a_failed_check_is_reported_and_the_rest_still_run(session, monkeypatch)
     monkeypatch.setattr(ac, "check_s3", refuse)
     _, errors = ac.run_checks(session, ["us-east-1"], 90)
     assert len(errors) == 1 and errors[0].startswith("S3 public access")
+
+
+def test_no_way_into_the_account_is_not_a_finding(session, monkeypatch, capsys):
+    def refuse(*_):
+        raise ClientError({"Error": {"Code": "ExpiredToken", "Message": "no"}}, "GetCallerIdentity")
+    monkeypatch.setattr(ac, "run_checks", refuse)
+    assert ac.main(["--region", "us-east-1"]) == 2
+    assert "ExpiredToken" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("findings, errors, code", [

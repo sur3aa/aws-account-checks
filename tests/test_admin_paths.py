@@ -2,8 +2,10 @@ import json
 
 import boto3
 import pytest
+from botocore.exceptions import ClientError
 from moto import mock_aws
 
+import admin_paths
 from admin_paths import MAYBE, NO, YES, decide, main, read_account, report
 
 ME = "123456789012"
@@ -174,6 +176,131 @@ def test_a_condition_makes_it_a_maybe(account):
     account.user("sam")
     account.role("admin", ALL, aws=f"arn:aws:iam::{ME}:user/sam", condition={"Bool": {"aws:MultiFactorAuthPresent": "true"}})
     assert account.paths()["user sam"]["sure"] is False
+
+
+# ---------- routes that version 1.1.1 missed ----------
+
+def test_a_policy_that_says_your_own_user_means_you(account):
+    own = f"arn:aws:iam::{ME}:user/${{aws:username}}"
+    account.user("sam", allow("iam:PutUserPolicy", own))
+    account.user("kim", ALL, {"Effect": "Deny", "Action": "iam:*", "Resource": "*"})
+    account.user("safe", allow("iam:PutUserPolicy"), {"Effect": "Deny", "Action": "iam:PutUserPolicy", "Resource": own})
+    account.role("robot", allow("iam:PutRolePolicy", f"arn:aws:iam::{ME}:role/${{aws:username}}"), service="ec2.amazonaws.com")
+    assert list(account.paths()) == ["user sam"]
+
+
+def test_a_variable_nobody_can_fill_in_is_a_maybe(account):
+    account.user("sam", allow("iam:PutUserPolicy", f"arn:aws:iam::{ME}:user/${{aws:PrincipalTag/name}}"))
+    account.user("kim", allow("iam:PutUserPolicy", f"arn:aws:iam::{ME}:role/${{aws:PrincipalTag/name}}"))
+    assert {who: p["sure"] for who, p in account.paths().items()} == {"user sam": False}
+
+
+@pytest.mark.parametrize("action", ["iam:AttachGroupPolicy", "iam:PutGroupPolicy"])
+def test_changing_a_group_you_are_in(account, action):
+    account.iam.create_group(GroupName="leads")
+    for name in ("sam", "outsider"):
+        account.user(name, allow(action, f"arn:aws:iam::{ME}:group/leads"))
+    account.iam.add_user_to_group(GroupName="leads", UserName="sam")
+    assert list(account.paths()) == ["user sam"]
+    assert action in account.steps("user sam")[0]
+
+
+def test_joining_a_group_that_is_not_admin_but_leads_there(account):
+    for group, action in (("identity-team", "iam:*"), ("readers", "s3:Get*")):
+        account.iam.create_group(GroupName=group)
+        account.iam.put_group_policy(GroupName=group, PolicyName="p", PolicyDocument=doc(allow(action)))
+        account.user(f"joins-{group}", allow("iam:AddUserToGroup", f"arn:aws:iam::{ME}:group/{group}"))
+    assert list(account.paths()) == ["user joins-identity-team"]
+    steps = account.steps("user joins-identity-team")
+    assert len(steps) == 2 and "join the group identity-team" in steps[0]
+
+
+def test_going_back_to_an_old_version_of_a_policy(account):
+    for name, first in (("once-open", ALL), ("never-open", allow("s3:*"))):
+        arn = account.policy(name, first)
+        account.iam.create_policy_version(PolicyArn=arn, PolicyDocument=doc(allow("iam:SetDefaultPolicyVersion")), SetAsDefault=True)
+        account.user(f"has-{name}")
+        account.iam.attach_user_policy(UserName=f"has-{name}", PolicyArn=arn)
+    assert list(account.paths()) == ["user has-once-open"]
+    assert "iam:SetDefaultPolicyVersion" in account.steps("user has-once-open")[0]
+
+
+def test_giving_power_to_a_role_and_then_switching_to_it(account):
+    account.role("deploy", allow("s3:*"), aws=f"arn:aws:iam::{ME}:user/sam")
+    account.user("sam", allow("iam:AttachRolePolicy", f"arn:aws:iam::{ME}:role/deploy"))
+    account.user("kim", allow("iam:AttachRolePolicy", f"arn:aws:iam::{ME}:role/deploy"))    # the role doesn't trust Kim
+    assert list(account.paths()) == ["user sam"]
+    steps = account.steps("user sam")
+    assert "attach an admin policy to the role deploy" in steps[0] and "switch to the role deploy" in steps[1]
+
+
+def test_a_role_that_puts_a_user_in_the_admin_group_and_becomes_them(account):
+    account.iam.create_group(GroupName="admins")
+    account.iam.put_group_policy(GroupName="admins", PolicyName="p", PolicyDocument=doc(ALL))
+    account.user("kim")
+    account.role("helpdesk", allow("iam:AddUserToGroup"), allow("iam:CreateAccessKey"), service="lambda.amazonaws.com")
+    steps = account.steps("role helpdesk")
+    assert "add kim to the group admins" in steps[0] and "access key for kim" in steps[1]
+
+
+def test_lambda_permissions_that_name_functions(account):
+    account.role("worker", ALL, service="lambda.amazonaws.com")
+    passes = allow("iam:PassRole", f"arn:aws:iam::{ME}:role/worker")
+    functions = f"arn:aws:lambda:*:{ME}:function:"
+    account.user("dev", passes, allow("lambda:CreateFunction", functions + "*"), allow("lambda:InvokeFunction", functions + "dev-*"))
+    account.user("split", passes, allow("lambda:CreateFunction", functions + "a-*"), allow("lambda:InvokeFunction", functions + "b-*"))
+    account.user("denied", passes, allow("lambda:*", functions + "*"), {"Effect": "Deny", "Action": "lambda:Create*", "Resource": "*"})
+    assert list(account.paths()) == ["user dev"]
+
+
+def test_a_server_permission_that_names_resources_is_a_maybe(account):
+    account.user("dev", allow("iam:PassRole"), allow("ec2:RunInstances", "arn:aws:ec2:*:*:instance/*"))
+    assert account.paths()["user dev"]["sure"] is False
+
+
+def test_a_server_permission_cancelled_by_a_deny_is_a_no(account):
+    account.user("dev", ALL, {"Effect": "Deny", "Action": "iam:*", "NotResource": f"arn:aws:iam::{ME}:role/boss"},
+                 {"Effect": "Deny", "Action": "ec2:RunInstances", "Resource": "arn:aws:ec2:*:*:instance/*"},
+                 {"Effect": "Deny", "Action": ["iam:Update*", "iam:Attach*", "iam:Create*"], "Resource": "*"})
+    assert account.paths() == {}
+
+
+def test_the_shortest_chain_is_the_one_shown(account):
+    account.role("a-detour", allow("iam:PutRolePolicy"), aws=f"arn:aws:iam::{ME}:user/sam")
+    account.role("z-direct", ALL, aws=f"arn:aws:iam::{ME}:user/sam")
+    account.user("sam", allow("iam:AttachRolePolicy", f"arn:aws:iam::{ME}:role/a-detour"))
+    assert account.steps("user sam") == ["switch to the role z-direct (sts:AssumeRole)"]
+
+
+def test_another_way_to_write_everything(account):
+    account.user("sam", allow("*:*"))
+    assert "user sam" in report(*read_account(account.iam))["admins"]
+
+
+def test_a_certain_way_in_beats_an_uncertain_one_to_the_same_role(account):
+    account.user("sam", allow("sts:AssumeRole"))
+    mfa = {"Bool": {"aws:MultiFactorAuthPresent": "true"}}
+    account.role("admin", ALL, aws=f"arn:aws:iam::{ME}:user/sam", condition=mfa,
+                 also={"Effect": "Allow", "Principal": {"AWS": f"arn:aws:iam::{ME}:root"}, "Action": "sts:AssumeRole"})
+    assert account.paths()["user sam"]["sure"]
+
+
+def test_a_boundary_that_denies_switching_is_respected(account):
+    limit = account.policy("limit", ALL, {"Effect": "Deny", "Action": "sts:*", "Resource": "*"})
+    account.user("sam")
+    account.role("admin", ALL, aws=f"arn:aws:iam::{ME}:user/sam")
+    assert list(account.paths()) == ["user sam"]
+    assert report(*read_account(WithBoundary(account.iam, "sam", limit)))["paths"] == []
+
+
+@pytest.mark.parametrize("code", ["AccessDenied", "ExpiredToken"])
+def test_an_account_it_cannot_read_is_not_a_finding(account, monkeypatch, capsys, code):
+    def refuse(_):
+        raise ClientError({"Error": {"Code": code, "Message": "no"}}, "GetAccountAuthorizationDetails")
+    monkeypatch.setattr(admin_paths, "read_account", refuse)
+    assert main([]) == 2
+    said = capsys.readouterr()
+    assert said.out == "" and "NOT CHECKED" in said.err and code in said.err
 
 
 # ---------- limits ----------

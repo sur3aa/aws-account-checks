@@ -8,6 +8,7 @@
 import argparse
 import csv
 import io
+import ipaddress
 import json
 import sys
 import time
@@ -15,6 +16,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 
 ANYWHERE = {"0.0.0.0/0", "::/0"}
+PRIVATE_IPV6 = "fc00::/7"
 ADMIN_PORTS = {22: "SSH", 3389: "RDP"}
 S3_SETTINGS = ("BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets")
 ROOT = "<root_account>"
@@ -40,11 +42,15 @@ def problem(name, exc):
 
 # 1. Security groups ---------------------------------------------------------
 
+def wide_open(rule):
+    """The sources of a rule that cover a large part of the internet, such as 0.0.0.0/0 or 128.0.0.0/1."""
+    sources = [r.get("CidrIp") for r in rule.get("IpRanges", [])] + [r.get("CidrIpv6") for r in rule.get("Ipv6Ranges", [])]
+    return [s for s in sources if s and s != PRIVATE_IPV6 and ipaddress.ip_network(s, strict=False).prefixlen < 8]
+
+
 def exposed_services(rule):
-    """What one inbound rule exposes to the whole internet, as a list of names."""
-    sources = {r.get("CidrIp") for r in rule.get("IpRanges", [])}
-    sources |= {r.get("CidrIpv6") for r in rule.get("Ipv6Ranges", [])}
-    if not sources & ANYWHERE:
+    """What one inbound rule exposes to the internet, as a list of names."""
+    if not wide_open(rule):
         return []
     if rule["IpProtocol"] == "-1":
         return ["all traffic"]
@@ -59,11 +65,13 @@ def check_security_groups(ec2, region):
     for page in ec2.get_paginator("describe_security_groups").paginate():
         for group in page["SecurityGroups"]:
             for rule in group.get("IpPermissions", []):
+                sources = wide_open(rule)
+                where = "the whole internet" if ANYWHERE & set(sources) else f"a large part of the internet ({', '.join(sources)})"
                 for service in exposed_services(rule):
                     findings.append(Finding(
                         "open-security-group", "HIGH",
                         f"{region}/{group['GroupId']} ({group['GroupName']})",
-                        f"{service} is open to the whole internet"))
+                        f"{service} is open to {where}"))
     return findings
 
 
@@ -223,7 +231,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     import boto3
-    findings, errors = run_checks(boto3.Session(profile_name=args.profile), args.region, args.days)
+    try:
+        findings, errors = run_checks(boto3.Session(profile_name=args.profile), args.region, args.days)
+    except Exception as exc:  # No access, or an expired sign-in, must not look like an answer.
+        findings, errors = [], [problem("the whole account", exc)]
 
     if args.json:
         print(json.dumps({"findings": [asdict(f) for f in findings], "errors": errors}, indent=2))
